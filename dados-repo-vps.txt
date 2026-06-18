@@ -1,0 +1,51 @@
+DADOS DO REPO NA VPS - agente-garagemrr
+Coletado: 2026-06-17
+
+== DOMINIO / ROTA ==
+URL webhook : https://rafael-veiculos.appzoi.com.br/webhook/inbound
+DNS         : rafael-veiculos.appzoi.com.br -> 147.79.87.179
+
+== VPS ==
+Host  : 147.79.87.179 (VPS2)
+Acesso: ssh root@147.79.87.179
+
+== NGINX ==
+Config enabled : /etc/nginx/sites-enabled/rafael-veiculos.appzoi.com.br
+                 -> /etc/nginx/sites-available/rafael-veiculos.appzoi.com.br
+server_name    : rafael-veiculos.appzoi.com.br
+proxy_pass     : http://127.0.0.1:8323
+listen         : 443 ssl (Certbot) + 80
+
+== SERVICO ==
+Runtime : uvicorn (FastAPI, Python 3.12)
+PID     : 80187
+Porta   : 127.0.0.1:8323
+CWD     : /opt/rafael-veiculos/current
+Dono    : rafaelagent
+
+== REPO LOCAL NA VPS ==
+Path raiz : /opt/rafael-veiculos
+Estrutura : current/ + shared/ (deploy style; shared contem .venv)
+GIT       : ausente (.git nao existe, sem remote) - deploy por copia direta
+
+Conteudo de /opt/rafael-veiculos/current:
+  agent/
+  app/            (__init__.py, config.py, logging_setup.py, main.py, orchestrator.py)
+  data/
+  fluxo-qualificacao.md
+  planning/
+  pyproject.toml
+  qualification/
+  scripts/
+  services/
+  skill-crm.md
+  skill-framework.md
+  state/
+  storage/
+  validators/
+
+== ROTA WEBHOOK (codigo) ==
+Arquivo : app/main.py:92
+Handler : @app.post("/webhook/inbound")
+          async def webhook_inbound(request: Request)  (linha 93)
+Dump    : grava JSON inbound em DUMP_DIR (main.py:151)
