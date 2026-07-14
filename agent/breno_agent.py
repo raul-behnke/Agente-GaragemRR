@@ -13,16 +13,18 @@ from pathlib import Path
 from agno.agent import Agent
 from agno.db.sqlite import SqliteDb
 from agno.models.openai import OpenAIChat
+from agno.run.agent import RunStatus
 from loguru import logger
 
 from agent.tools import (
     agendar_visita,
     buscar_horarios_livres,
-    consultar_estoque,
     consultar_faq,
+    puxar_ficha_veiculo,
 )
 from app.config import get_settings
 from qualification.pre_response_analysis import PreResponseAnalysis
+from services.inventory_service import get_inventory
 from services.usage_tracker import record_llm_usage
 
 
@@ -72,7 +74,7 @@ def _create_agent(*, session_id: str, contact_id: str) -> Agent:
         model=OpenAIChat(id=s.OPENAI_MODEL, api_key=s.OPENAI_KEY),
         description=SYSTEM_PROMPT,
         instructions=[],  # instruções já estão no description (markdown completo)
-        tools=[consultar_estoque, consultar_faq, buscar_horarios_livres, agendar_visita],
+        tools=[puxar_ficha_veiculo, consultar_faq, buscar_horarios_livres, agendar_visita],
         db=_agno_db,
         session_id=session_id,
         user_id=contact_id,
@@ -88,6 +90,8 @@ def build_context(
     turno: str,
     historico: list[dict],
     system_injections: list[str] | None = None,
+    inventario_snapshot: str = "",
+    inventario_total: int = 0,
 ) -> str:
     """Monta o input do turno com estado + decisão do backend + injections."""
     state = analysis.state
@@ -108,6 +112,22 @@ def build_context(
         inj_block = (
             "\n# Notas operacionais do SISTEMA (decisões já tomadas — apenas reaja)\n"
             + "\n".join(f"- {i}" for i in system_injections)
+        )
+
+    inv_block = ""
+    if inventario_snapshot:
+        inv_block = (
+            f"\n# INVENTÁRIO ATUAL ({inventario_total} veículos ativos)\n"
+            "Formato: [external_id] Marca Modelo Versão | ano | km | câmbio | "
+            "combustível | preço | carroceria | cor | top-3 opcionais\n"
+            "Raciocine sobre ESTA lista. Ao casar o modelo pedido pelo lead, "
+            "IGNORE sufixo de versão/geração (ex.: 'Gol G6'→Gol, 'Palio "
+            "Adventure'→Palio, 'S10 Advantage'→S10) e trate sinônimos de marca "
+            "(VW=Volkswagen, GM=Chevrolet). Se o modelo pedido NÃO existe, "
+            "ofereça alternativa da MESMA carroceria e faixa de preço próxima. "
+            "NUNCA invente external_id, preço, ano, km ou cor — use só o que "
+            "está aqui (ou `puxar_ficha_veiculo` pra detalhe).\n\n"
+            f"{inventario_snapshot}\n"
         )
 
     return f"""[NOTAS INVISÍVEIS DO SISTEMA]
@@ -133,13 +153,13 @@ def build_context(
 - Motivo escalar: {analysis.motivo_escalar or '-'}
 - Qualificação completa? {analysis.qualificado_completo}
 {inj_block}
-
+{inv_block}
 # O que fazer agora
-1. Se o lead fez uma pergunta, RESPONDA primeiro (use consultar_faq ou consultar_estoque).
+1. Se o lead fez uma pergunta, RESPONDA primeiro. Sobre veículo → use o bloco INVENTÁRIO ATUAL (e `puxar_ficha_veiculo` p/ detalhe). Sobre a loja → `consultar_faq`.
 2. Se o SISTEMA já enviou fotos (ver notas), comente brevemente e siga — NÃO chame tool de fotos.
 3. Se `deve_escalar=true`, encerre com mensagem de handoff.
 4. Senão, faça a `próxima pergunta permitida` (pode adaptar tom, mantenha essência).
-5. Nunca invente dados de veículo. Use somente o que voltar das tools.
+5. Nunca invente dados de veículo. Use somente o que está no INVENTÁRIO ATUAL ou voltou das tools.
 
 [MENSAGEM ATUAL DO LEAD]
 {turno}
@@ -158,7 +178,21 @@ async def run_agent(
     contact_id = analysis.state.contact_id
 
     agent = _create_agent(session_id=session_id, contact_id=contact_id)
-    input_text = build_context(analysis, turno, historico, system_injections)
+
+    try:
+        inv_snapshot, inv_total = await get_inventory().snapshot_ativo()
+    except Exception as e:
+        logger.warning(f"[agent] falha ao carregar inventário p/ contexto: {e}")
+        inv_snapshot, inv_total = "", 0
+
+    input_text = build_context(
+        analysis,
+        turno,
+        historico,
+        system_injections,
+        inventario_snapshot=inv_snapshot,
+        inventario_total=inv_total,
+    )
 
     s = get_settings()
     try:
@@ -167,6 +201,16 @@ async def run_agent(
         _latency_ms = int((time.perf_counter() - _t0) * 1000)
     except Exception as e:
         logger.error(f"[agent] erro Agno: {e}")
+        return AgentRun(
+            response_text="Tive uma instabilidade aqui. Pode mandar de novo num instante?"
+        )
+
+    # Agno não levanta exception em falha de provider (ex.: quota da OpenAI
+    # estourada) — ele guarda o texto do erro em response.content e marca
+    # status=ERROR. Sem esse check, o erro cru do provider vaza pro WhatsApp
+    # do lead.
+    if getattr(response, "status", None) == RunStatus.error:
+        logger.error(f"[agent] run com status=ERROR: {str(response.content)[:300]}")
         return AgentRun(
             response_text="Tive uma instabilidade aqui. Pode mandar de novo num instante?"
         )

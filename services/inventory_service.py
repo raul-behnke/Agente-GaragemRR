@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import time
+import unicodedata
 from typing import Iterable
 
 from loguru import logger
@@ -152,6 +153,11 @@ class InventoryService:
         await self._ensure_fresh()
         return next((v for v in self._vehicles if v.external_id == external_id), None)
 
+    async def snapshot_ativo(self) -> tuple[str, int]:
+        """Retorna (snapshot_formatado, n_ativos) do estoque ativo pro prompt."""
+        ativos = await self.list_all(incluir_inativos=False)
+        return format_inventory_snapshot(ativos), len(ativos)
+
     async def search(self, filters: VehicleFilters) -> SearchResult:
         await self._ensure_fresh()
 
@@ -189,8 +195,45 @@ class InventoryService:
         )
 
 
+def _strip_accents(s: str) -> str:
+    return "".join(
+        c for c in unicodedata.normalize("NFKD", s) if not unicodedata.combining(c)
+    )
+
+
 def _norm(s: str | None) -> str:
-    return (s or "").strip().lower()
+    return _strip_accents((s or "").strip().lower())
+
+
+def _fmt_km(km: int | None) -> str:
+    try:
+        v = int(km)
+    except (TypeError, ValueError):
+        return "? km"
+    return f"{v // 1000}k km" if v >= 1000 else f"{v} km"
+
+
+def format_inventory_snapshot(vehicles: list[Vehicle]) -> str:
+    """Lista compacta do estoque pro system prompt do agente (~90-120 chars/veículo).
+
+    Formato:
+      [external_id] Marca Modelo Versão | ano | km | câmbio | combustível |
+      R$preço | carroceria | cor | top-3 opcionais
+
+    O agente raciocina sobre ESTA lista inteira — não há busca determinística.
+    Casar modelo ignorando sufixo de versão/geração é responsabilidade do LLM.
+    """
+    lines: list[str] = []
+    for v in vehicles:
+        nome = " ".join(p for p in [v.marca, v.modelo, v.versao] if p).strip()
+        cat = v.carroceria or v.tipo_veiculo or "?"
+        opc = ", ".join(str(o) for o in v.opcionais[:3])
+        lines.append(
+            f"- [{v.external_id}] {nome} | {v.ano} | {_fmt_km(v.quilometragem)} "
+            f"| {v.cambio} | {v.combustivel or '?'} | R${int(v.preco)} "
+            f"| {cat} | {v.cor or '?'} | {opc}"
+        )
+    return "\n".join(lines)
 
 
 def _apply_filters(vehicles: Iterable[Vehicle], f: VehicleFilters) -> Iterable[Vehicle]:
@@ -251,10 +294,15 @@ def _relax_filters(f: VehicleFilters) -> Iterable[VehicleFilters]:
         yield f.model_copy(update={"combustivel": None})
     if f.ano_minimo:
         yield f.model_copy(update={"ano_minimo": max(2000, f.ano_minimo - 3)})
-    if f.modelo:
-        yield f.model_copy(update={"modelo": None})
+    # Carroceria relaxa ANTES de modelo: lead que nomeou um modelo específico
+    # (ex.: "Etios sedan") se importa mais com o modelo do que com a carroceria.
+    # carroceria_fonte costuma ser "dicionario" (baixa confiança) — manter o
+    # modelo e devolver o carro real (ainda que outra carroceria) é melhor do
+    # que descartar o modelo e oferecer um veículo aleatório de mesma carroceria.
     if f.carroceria:
         yield f.model_copy(update={"carroceria": None})
+    if f.modelo:
+        yield f.model_copy(update={"modelo": None})
     if f.marca:
         # mantém só marca + tipo_veiculo se houver
         yield VehicleFilters(marca=f.marca, tipo_veiculo=f.tipo_veiculo)

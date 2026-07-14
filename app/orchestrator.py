@@ -44,6 +44,14 @@ from validators.response_validator import trim_extra_questions, validate
 
 _settings = get_settings()
 
+# Pergunta direta de preço/valor do lead — usada p/ garantir que o handoff
+# não engula a pergunta (responde antes de escalar).
+_PRICE_Q_RE = re.compile(
+    r"\b(quanto|qual\s+(o\s+)?(valor|pre[çc]o)|pre[çc]o|valor|quanto\s+custa|"
+    r"quanto\s+(sai|fica|tá|ta))\b",
+    re.IGNORECASE,
+)
+
 active_tasks: dict[str, asyncio.Task] = {}
 first_seen: dict[str, float] = {}
 
@@ -129,6 +137,67 @@ async def _process_contact(
                         telefone=contact_meta.get("phone"),
                     )
 
+                # === Lead já escalado: consultor humano assumiu, bot não responde mais ===
+                # Sem isso o LLM recebe um turno sem pergunta pendente (funil
+                # zerado) e improvisa filler genérico (ex.: em inglês). Loga o
+                # inbound e sai — sem rodar o agente, sem enviar resposta.
+                if state.status == "handed_off":
+                    logger.info(
+                        f"[orchestrator] lead já handed_off — ignorando novo turno "
+                        f"contact={contact_id}"
+                    )
+                    await upsert_cursor(
+                        session,
+                        contact_id=contact_id,
+                        conversation_id=conversation_id,
+                        last_message_id=new_inbound[-1].get("id", ""),
+                        last_message_date=new_inbound[-1].get("dateAdded", ""),
+                    )
+                    await save_state(session, state)
+                    return
+
+                # === Turno vazio sem áudio pendente: evento sem conteúdo ===
+                # Mensagens tipo reação/story do Instagram (message.type=18,
+                # body="") chegam como inbound "novo" e sem isso rodam o LLM
+                # à toa (custo) sem nunca ter o que responder. Só avança
+                # cursor e sai — espera a próxima msg real do lead.
+                if not turno.strip():
+                    logger.info(
+                        f"[orchestrator] turno vazio (sem áudio pendente) — "
+                        f"pulando contact={contact_id}"
+                    )
+                    await upsert_cursor(
+                        session,
+                        contact_id=contact_id,
+                        conversation_id=conversation_id,
+                        last_message_id=new_inbound[-1].get("id", ""),
+                        last_message_date=new_inbound[-1].get("dateAdded", ""),
+                    )
+                    await save_state(session, state)
+                    return
+
+                # === Áudio não transcrito: pede reenvio (determinístico) ===
+                # Sem isso o LLM recebe turno vazio e alucina "não recebi sua
+                # mensagem". Responde pedindo reenvio e não roda o agente.
+                if _turno_audio_unresolved(turno):
+                    logger.warning(
+                        f"[orchestrator] turno só áudio não-resolvido — pede reenvio "
+                        f"contact={contact_id}"
+                    )
+                    await asyncio.shield(
+                        _commit_turn(
+                            ghl=ghl,
+                            session=session,
+                            contact_id=contact_id,
+                            conversation_id=conversation_id,
+                            resposta=_AUDIO_RESEND_MSG,
+                            last_msg=new_inbound[-1],
+                            state=state,
+                            attachments=[],
+                        )
+                    )
+                    return
+
                 # === PRÉ-FILTRO: link de anúncio ML/OLX ===
                 # Se a 1ª msg vem com link, extrai veículo do slug e pré-popula
                 # `veiculo_interesse` para o extractor não fazer a pergunta redundante.
@@ -165,15 +234,16 @@ async def _process_contact(
                 # Pre-response analysis
                 analysis = await analyze(turno, state)
 
-                # Oferta externa (vendedor de moto/carro pra revenda) — recusa cordial + encerra
-                if early_intent.is_external_offer:
+                # Oferta externa — MOTO está fora de escopo (loja só carro):
+                # recusa cordial + encerra.
+                if early_intent.is_external_offer and early_intent.is_moto:
                     logger.info(
-                        f"[orchestrator] oferta externa detectada — recusa + encerra contact={contact_id}"
+                        f"[orchestrator] oferta externa MOTO — recusa + encerra contact={contact_id}"
                     )
                     recusa = (
-                        "Olá! Agradeço o contato, mas no momento não estamos "
-                        "comprando veículos pra revenda. Qualquer coisa, "
-                        "fico à disposição."
+                        "Olá! Agradeço o contato, mas trabalhamos somente com "
+                        "carros — motos estão fora do nosso escopo. Qualquer "
+                        "coisa, fico à disposição."
                     )
                     analysis.deve_escalar = False
                     await asyncio.shield(
@@ -190,6 +260,27 @@ async def _process_contact(
                     )
                     return
 
+                # Oferta externa de CARRO ("apenas vender") — política: tratar
+                # como TROCA. Oferece avaliação presencial e entra no funil de
+                # troca em vez de descartar o lead.
+                if early_intent.is_external_offer:
+                    logger.info(
+                        f"[orchestrator] oferta externa CARRO — tratando como troca contact={contact_id}"
+                    )
+                    if analysis.state.intencao not in ("troca", "troco_na_troca"):
+                        analysis.state.intencao = "troca"
+                    from qualification.flows import (
+                        proximo_campo as _prox,
+                        qualificacao_completa as _qc,
+                    )
+                    _completo = _qc(analysis.state)
+                    _p = None if _completo else _prox(analysis.state)
+                    analysis.qualificado_completo = _completo
+                    analysis.deve_escalar = _completo
+                    analysis.proximo_campo = _p.campo if _p else None
+                    analysis.proxima_pergunta_permitida = _p.pergunta_permitida if _p else None
+                    analysis.proximo_campo_eh_sensivel = _p.eh_dado_sensivel if _p else False
+
                 # Histórico recente (últimas 8 msgs em ordem cronológica)
                 hist_sorted = sorted(msgs, key=lambda m: m.get("dateAdded") or "")
                 historico = hist_sorted[-8:]
@@ -198,6 +289,18 @@ async def _process_contact(
                 intent = early_intent
                 system_injections: list[str] = []
                 photos_to_send: list[str] = []
+
+                # "Apenas vender" (carro) → tratado como troca acima. Orienta o
+                # agente a oferecer avaliação presencial e seguir o funil.
+                if intent.is_external_offer and not intent.is_moto:
+                    system_injections.append(
+                        "O lead quer VENDER o carro dele pra loja. Política: "
+                        "trabalhamos com TROCA — avaliamos o veículo dele "
+                        "presencialmente e ele leva um dos nossos no negócio. "
+                        "NÃO recuse, NÃO prometa valor de compra/avaliação (é "
+                        "sempre presencial). Acolha, explique que fazemos troca, "
+                        "e siga a próxima pergunta permitida do funil de troca."
+                    )
 
                 # Política de crédito Mercado Pago — injeta orientação real pra
                 # evitar que o agente caia em "vou confirmar com consultor".
@@ -248,6 +351,34 @@ async def _process_contact(
                             "Pergunte de forma curta qual veículo ele quer ver."
                         )
 
+                # Cadência: não empurrar dado sensível quando o lead está
+                # explorando (pediu foto/opções). Responde o que ele quer e
+                # adia CPF/nascimento até ele topar simular. (Fase 3.1)
+                if analysis.proximo_campo_eh_sensivel and (
+                    intent.is_asking_for_photos or intent.is_asking_for_vehicle
+                ):
+                    system_injections.append(
+                        "O lead está EXPLORANDO (pediu fotos/opções) e o próximo "
+                        "campo do funil é um DADO SENSÍVEL (CPF, nascimento, etc). "
+                        "NÃO peça esse dado agora. Responda primeiro o que ele "
+                        "pediu e siga leve — só peça dados de simulação quando ele "
+                        "demonstrar que quer avançar pro financiamento."
+                    )
+
+                # Handoff não pode engolir pergunta direta do lead. Se ele acabou
+                # de perguntar preço/veículo/foto, responde ANTES de escalar. (3.2)
+                if analysis.deve_escalar and (
+                    intent.is_asking_for_vehicle
+                    or intent.is_asking_for_photos
+                    or _PRICE_Q_RE.search(turno or "")
+                ):
+                    system_injections.append(
+                        "Antes de encerrar/escalar, RESPONDA a pergunta que o lead "
+                        "acabou de fazer (se for preço/ano/km/disponibilidade, "
+                        "consulte o bloco INVENTÁRIO ATUAL). Só depois envie a "
+                        "mensagem de transferência pro consultor."
+                    )
+
                 # Agente
                 last_appointment_result.set(None)
                 run = await run_agent(
@@ -282,28 +413,43 @@ async def _process_contact(
                         f"({len(run.response_text)}→{len(final_text)} chars)"
                     )
 
-                # 2. Validator (1 retry só, e não cai em fallback por '2 perguntas')
+                # 2. Validator (até 2 reprompts corretivos; auto-fix cobre '2 perguntas')
                 v = validate(
                     response_text=final_text,
                     tool_calls_made=tool_names,
                     nao_repetir=analysis.nao_repetir,
                 )
-                if not v.ok:
-                    logger.warning(f"[orchestrator] validator bloqueou motivos={v.motivos}")
+                for _attempt in range(2):
+                    if v.ok:
+                        break
+                    logger.warning(
+                        f"[orchestrator] validator bloqueou (tentativa {_attempt + 1}) "
+                        f"motivos={v.motivos}"
+                    )
                     fix_run = await _reprompt_fix(analysis, turno, historico, final_text, v.motivos)
                     final_text = trim_extra_questions(fix_run.response_text)
                     tool_names.extend(tc["name"] for tc in fix_run.tool_calls)
-                    # Re-valida e LOGA se ainda falhou, mas envia mesmo assim
-                    # (auto-fix do trim já garante 1 pergunta no máximo)
-                    v2 = validate(
+                    v = validate(
                         response_text=final_text,
                         tool_calls_made=tool_names,
                         nao_repetir=analysis.nao_repetir,
                     )
-                    if not v2.ok:
+                if not v.ok:
+                    # Violação factual (preço/ano/km sem tool) é a pior: NÃO enviar
+                    # dado inventado. Substitui por fallback seguro que pede o modelo.
+                    if any("consultar_estoque" in m for m in v.motivos):
                         logger.error(
-                            f"[orchestrator] validator falhou retry, enviando mesmo assim. "
-                            f"motivos={v2.motivos}"
+                            f"[orchestrator] specs sem tool após retries — fallback seguro. "
+                            f"motivos={v.motivos}"
+                        )
+                        final_text = (
+                            "Deixa eu confirmar essa informação no nosso estoque pra não "
+                            "te passar nada errado. Qual modelo você quer que eu verifique?"
+                        )
+                    else:
+                        logger.error(
+                            f"[orchestrator] validator falhou após retries, enviando mesmo assim. "
+                            f"motivos={v.motivos}"
                         )
 
                 # Atualiza histórico de perguntas feitas pelo bot (heurística simples)
@@ -311,6 +457,11 @@ async def _process_contact(
                     if analysis.proxima_pergunta_permitida and \
                        analysis.proxima_pergunta_permitida not in analysis.state.perguntas_feitas:
                         analysis.state.perguntas_feitas.append(analysis.proxima_pergunta_permitida)
+                    # Anti-loop: registra o CAMPO no rolling window (permite
+                    # repetição p/ contar). Janela últimas 12 entradas.
+                    analysis.state.campos_perguntados = (
+                        analysis.state.campos_perguntados + [analysis.proximo_campo]
+                    )[-12:]
 
                 # Ciclo de vida — timestamps (Fase 2)
                 _ts = now_iso()
@@ -535,6 +686,26 @@ async def _commit_turn(
     )
 
 
+_AUDIO_URL_UNAVAILABLE = "[Áudio recebido — URL indisponível]"
+# Marcadores que indicam áudio recebido mas NÃO transcrito. Se o turno inteiro
+# for só isso, não deixamos o LLM alucinar ("não recebi sua mensagem") — pedimos
+# reenvio de forma determinística.
+_AUDIO_UNRESOLVED_MARKERS = {
+    "[Áudio recebido — transcrição indisponível]",
+    _AUDIO_URL_UNAVAILABLE,
+}
+_AUDIO_RESEND_MSG = (
+    "Recebi seu áudio, mas não consegui ouvir direito por aqui. 🙏 "
+    "Pode reenviar ou me mandar por texto?"
+)
+
+
+def _turno_audio_unresolved(turno: str) -> bool:
+    """True se o turno é composto SOMENTE por marcadores de áudio não-transcrito."""
+    lines = [ln.strip() for ln in (turno or "").split("\n") if ln.strip()]
+    return bool(lines) and all(ln in _AUDIO_UNRESOLVED_MARKERS for ln in lines)
+
+
 async def _resolve_voice_notes(new_inbound: list[dict], all_msgs: list[dict]) -> None:
     """Substitui body de mensagens de voice note pela transcrição (in-place)."""
     for m in new_inbound:
@@ -557,6 +728,11 @@ async def _resolve_voice_notes(new_inbound: list[dict], all_msgs: list[dict]) ->
             if audio_url:
                 logger.info(f"[orchestrator] msg só com áudio — transcrevendo {audio_url[:80]}")
                 m["body"] = await transcrever_audio(audio_url)
+            elif _audio_url_from_messages(all_msgs):
+                # Áudio existe na conversa mas URL não veio nesta msg — marca como
+                # não resolvido (evita turno vazio → alucinação do LLM).
+                logger.warning("[orchestrator] msg de áudio sem URL — marcando não resolvido")
+                m["body"] = _AUDIO_URL_UNAVAILABLE
 
 
 def _audio_url_from_message(msg: dict) -> str | None:

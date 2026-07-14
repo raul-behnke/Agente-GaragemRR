@@ -39,22 +39,41 @@ async def analyze(turno: str, state: LeadState) -> PreResponseAnalysis:
 
     completo = qualificacao_completa(new_state)
     escala, motivo = deve_escalar_imediato(new_state)
-    proximo: CampoPendente | None = None if (completo or escala) else proximo_campo(new_state)
 
-    # Lista de campos pendentes (descritivos)
+    # Anti-loop (espelha amc question_planner): campos perguntados >=2x sem
+    # resposta utilizável são PULADOS. Resolve os loops "intencao=None".
+    pular = {
+        c for c in set(new_state.campos_perguntados)
+        if new_state.campos_perguntados.count(c) >= 2
+    }
+
+    # Próximo campo: o primeiro pendente que NÃO está na lista de pulados.
+    proximo: CampoPendente | None = None
     pendentes: list[str] = []
+    loop_exausto = False
     if not completo and not escala:
-        # simula a sequência rodando uma cópia até esgotar
         tmp = new_state.model_copy(deep=True)
         max_iter = 20
         while max_iter > 0:
             p = proximo_campo(tmp)
             if not p:
                 break
-            pendentes.append(p.campo)
-            # marca como satisfeito com placeholder coerente
+            if p.campo not in pular:
+                pendentes.append(p.campo)
+                if proximo is None:
+                    proximo = p
+            # marca como satisfeito (placeholder) p/ avançar a simulação,
+            # seja porque já registramos, seja porque está pulado.
             setattr(tmp, p.campo, _placeholder_for(p.campo))
             max_iter -= 1
+        # Tinha pendência real mas tudo caiu na lista de pulados → escala humana
+        # em vez de ficar repetindo a mesma pergunta (mata o loop).
+        if proximo is None and proximo_campo(new_state) is not None:
+            loop_exausto = True
+
+    deve_escalar = completo or escala or loop_exausto
+    if loop_exausto and not motivo:
+        motivo = "anti-loop: campo(s) perguntado(s) 2x sem resposta — escala humana"
 
     analysis = PreResponseAnalysis(
         state=new_state,
@@ -64,7 +83,7 @@ async def analyze(turno: str, state: LeadState) -> PreResponseAnalysis:
         proximo_campo=proximo.campo if proximo else None,
         proximo_campo_eh_sensivel=proximo.eh_dado_sensivel if proximo else False,
         nao_repetir=list(new_state.perguntas_feitas),
-        deve_escalar=completo or escala,
+        deve_escalar=deve_escalar,
         motivo_escalar=motivo or ("qualificação completa" if completo else None),
         qualificado_completo=completo,
     )
@@ -72,7 +91,7 @@ async def analyze(turno: str, state: LeadState) -> PreResponseAnalysis:
     logger.info(
         f"[pre_analysis] contact={new_state.contact_id} intencao={new_state.intencao} "
         f"detectados={analysis.campos_detectados} pendentes={pendentes[:3]} "
-        f"escala={analysis.deve_escalar}"
+        f"pular={sorted(pular)} escala={analysis.deve_escalar}"
     )
     return analysis
 

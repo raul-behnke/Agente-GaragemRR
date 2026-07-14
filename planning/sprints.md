@@ -27,7 +27,7 @@
 
 ```
 # Auth
-PIT_TOKEN=REDACTED
+PIT_TOKEN=pit-6fe22cba-9658-411a-b9f8-40f00396d95c
 LOCATION_ID=dizaHgJgePGD6QT8yHHj
 GHL_BASE_URL=https://services.leadconnectorhq.com
 GHL_API_VERSION=2021-07-28

@@ -162,7 +162,7 @@ async def extract_fields(turno: str, state: LeadState) -> dict:
     try:
         _t0 = time.perf_counter()
         resp = await client.chat.completions.create(
-            model=s.OPENAI_MODEL,
+            model=s.EXTRACTOR_MODEL,
             response_format={"type": "json_object"},
             temperature=0.0,
             messages=[
@@ -173,7 +173,7 @@ async def extract_fields(turno: str, state: LeadState) -> dict:
         _latency_ms = int((time.perf_counter() - _t0) * 1000)
         _usage = getattr(resp, "usage", None)
         await record_llm_usage(
-            model=s.OPENAI_MODEL,
+            model=s.EXTRACTOR_MODEL,
             call_type="extract",
             input_tokens=getattr(_usage, "prompt_tokens", 0) or 0,
             output_tokens=getattr(_usage, "completion_tokens", 0) or 0,

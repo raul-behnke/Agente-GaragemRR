@@ -40,12 +40,19 @@ class Settings(BaseSettings):
 
     # OpenAI
     OPENAI_KEY: str
-    OPENAI_MODEL: str = "gpt-4o-mini"
+    # Agente conversacional. gpt-4o-mini não segue as regras de cadência com
+    # confiabilidade (repete pergunta, afirma preço/ano/km sem tool, enfileira
+    # perguntas) → ~18% das sessões batiam guardrail. gpt-4o obedece o prompt.
+    OPENAI_MODEL: str = "gpt-4o"
+    # Modelo dedicado p/ extração de campos + classificação de intenção.
+    # gpt-4o-mini erra a classificação intencao (troca/venda) → loops. gpt-4o
+    # acerta. Agente conversacional segue no OPENAI_MODEL (custo controlado).
+    EXTRACTOR_MODEL: str = "gpt-4o"
 
-    # Telemetria de custo (USD). Defaults = preços gpt-4o-mini + whisper-1 (2024/2025).
+    # Telemetria de custo (USD). Defaults = preços gpt-4o + whisper-1 (2024/2025).
     # Ajustáveis por .env; também persistidos na tabela `pricing` para o Hub.
-    OPENAI_PRICE_INPUT_PER_1K: float = 0.00015   # gpt-4o-mini input  $0.150 / 1M
-    OPENAI_PRICE_OUTPUT_PER_1K: float = 0.00060  # gpt-4o-mini output $0.600 / 1M
+    OPENAI_PRICE_INPUT_PER_1K: float = 0.0025    # gpt-4o input  $2.50 / 1M
+    OPENAI_PRICE_OUTPUT_PER_1K: float = 0.0100   # gpt-4o output $10.00 / 1M
     WHISPER_PRICE_PER_MIN: float = 0.006         # whisper-1 $0.006 / minuto
     # Estimativa de duração de áudio quando não há parser (WhatsApp opus ~12.8 kbps).
     WHISPER_APPROX_BYTES_PER_SEC: int = 1600

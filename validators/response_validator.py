@@ -114,9 +114,10 @@ def validate(
     if _conta_perguntas(response_text) > 1:
         motivos.append("mais de uma pergunta na mesma mensagem")
 
-    # 2. menção a dado de estoque sem chamada de tool
-    if _menciona_dado_estoque(response_text) and "consultar_estoque" not in tool_calls_made:
-        motivos.append("afirma preço/ano/km sem ter chamado consultar_estoque")
+    # 2. (obsoleto) O estoque inteiro agora vai no prompt do agente
+    # (bloco INVENTÁRIO ATUAL) — a ancoragem factual não depende mais de uma
+    # tool-call. O agente lê dados diretamente do inventário em contexto.
+    # Guard de tool-call removido pra não bloquear respostas legítimas.
 
     # 3. placa nunca pro lead
     if PLACA_REGEX.search(response_text):

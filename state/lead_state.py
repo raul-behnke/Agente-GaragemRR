@@ -81,6 +81,11 @@ class LeadState(BaseModel):
     # Histórico das perguntas feitas pelo bot
     perguntas_feitas: list[str] = Field(default_factory=list)
 
+    # Anti-loop: rolling window dos CAMPOS perguntados (não o texto). Espelha
+    # amc question_planner.last_asked_fields. Se um campo aparece >=2x sem ser
+    # respondido, o fluxo o pula → evita loop "intencao=None" e escala.
+    campos_perguntados: list[str] = Field(default_factory=list)
+
     # Foco de veículo (último(s) apresentado(s) pelo bot — usado p/ resolver "tem fotos?")
     ultimo_veiculo_apresentado_id: str | None = None
     veiculos_apresentados_ids: list[str] = Field(default_factory=list)

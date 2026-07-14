@@ -11,7 +11,7 @@ from loguru import logger
 
 from services.calendar_service import criar_agendamento, listar_horarios
 from services.faq_service import get_faq
-from services.inventory_service import VehicleFilters, get_inventory
+from services.inventory_service import get_inventory
 
 # Resultado do último agendar_visita bem-sucedido no turno corrente.
 # Orchestrator lê após run_agent pra sincronizar appointment_id no LeadState.
@@ -20,54 +20,30 @@ last_appointment_result: ContextVar[dict | None] = ContextVar(
 )
 
 
-async def consultar_estoque(
-    marca: str | None = None,
-    modelo: str | None = None,
-    ano_minimo: int | None = None,
-    ano_maximo: int | None = None,
-    preco_minimo: float | None = None,
-    preco_maximo: float | None = None,
-    km_maximo: int | None = None,
-    cambio: str | None = None,
-    combustivel: str | None = None,
-    tipo_veiculo: str | None = None,
-    carroceria: str | None = None,
-    cor: str | None = None,
-    portas_minimas: int | None = None,
-    opcional: str | None = None,
-    texto_livre: str | None = None,
-) -> str:
-    """Busca veículos no estoque real da Rafael Veículos.
+async def puxar_ficha_veiculo(external_id: str) -> str:
+    """Puxa a ficha técnica COMPLETA de UM veículo do estoque pelo external_id.
 
-    USE SEMPRE que precisar afirmar disponibilidade, preço, ano, km ou apresentar
-    opções ao lead. Sem chamada desta tool, NUNCA mencione dados de veículos.
+    O estoque INTEIRO já está no bloco `# INVENTÁRIO ATUAL` do contexto — você
+    raciocina sobre aquela lista pra escolher/apresentar veículos. Use esta tool
+    APENAS quando o lead pergunta uma característica específica (opcional exato,
+    cor, km exata, versão) de um veículo que aparece no inventário e a linha
+    resumo não basta. NUNCA invente um external_id — use só os IDs do inventário.
 
     Args:
-        marca: Marca (CHEVROLET, RENAULT, FIAT, HYUNDAI, etc).
-        modelo: Modelo (ONIX, DUSTER, KICKS, HB20, etc).
-        ano_minimo: Ano mínimo do modelo.
-        ano_maximo: Ano máximo do modelo.
-        preco_minimo: Preço mínimo em reais.
-        preco_maximo: Preço máximo em reais.
-        km_maximo: Quilometragem máxima.
-        cambio: Manual | Automático | CVT | Automatizado.
-        combustivel: Flex | Diesel | Gasolina.
-        tipo_veiculo: Carro | Moto.
-        carroceria: Hatch | Sedan | SUV | Picape | Minivan | Crossover.
-        cor: Branco | Preto | Prata | Vermelho | etc.
-        portas_minimas: Número mínimo de portas.
-        opcional: Item opcional desejado (Airbag, Ar condicionado, etc).
-        texto_livre: Busca livre em título/marca/modelo/versão.
+        external_id: O `[external_id]` do veículo, exatamente como no inventário.
 
     Returns:
-        JSON com {encontrou_exato, encontrou_alternativas, resumo_busca,
-        veiculos, alternativas, total_estoque_ativo}.
+        JSON com todos os campos do veículo, ou {"error": "..."} se não achar.
     """
-    args = {k: v for k, v in locals().items() if v is not None}
-    logger.info(f"[tool consultar_estoque] args={args}")
+    logger.info(f"[tool puxar_ficha_veiculo] external_id={external_id!r}")
     inv = get_inventory()
-    result = await inv.search(VehicleFilters(**args))
-    return result.model_dump_json()
+    v = await inv.get_by_external_id(str(external_id).strip())
+    if not v:
+        return json.dumps(
+            {"error": f"veículo {external_id} não encontrado no inventário"},
+            ensure_ascii=False,
+        )
+    return v.model_dump_json()
 
 
 async def buscar_horarios_livres(data: str = "amanhã") -> str:

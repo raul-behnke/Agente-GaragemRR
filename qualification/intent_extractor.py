@@ -51,6 +51,8 @@ class TurnIntent(BaseModel):
     is_noise: bool = Field(default=False)
     is_external_offer: bool = Field(default=False)
     is_mp_credit: bool = Field(default=False)
+    # TRUE se o veículo ofertado/mencionado é MOTO (loja só trabalha carro).
+    is_moto: bool = Field(default=False)
 
 
 _INTENT_SYSTEM = """Classifique a INTENÇÃO da mensagem do lead numa revenda de veículos.
@@ -82,8 +84,11 @@ Retorne JSON estrito com os campos:
 
 - is_external_offer (bool): TRUE se o lead está OFERECENDO vender/anunciar algo
   pra loja (não comprar). Sinais: "tô com um/uma X pra vender", "vocês interessa?",
-  "tenho um carro/moto pra revender", "quero anunciar". Motos NUNCA são interesse
-  válido — Rafael Veículos só trabalha com carros.
+  "tenho um carro/moto pra revender", "quero anunciar".
+
+- is_moto (bool): TRUE se o veículo que o lead oferece/menciona é MOTO/motocicleta
+  (Falcon, CG, Fan, Biz, Factor, Bros, Twister, XRE, PCX, etc). Rafael Veículos só
+  trabalha com CARROS — moto é fora do escopo. FALSE se for carro ou indefinido.
 
 - is_mp_credit (bool): TRUE se o lead menciona crédito aprovado / pré-aprovado
   do Mercado Pago ou Mercado Livre. Sinais: "crédito aprovado no Mercado Pago",
@@ -98,7 +103,8 @@ Exemplos:
 - "Opportunity created" → {"is_noise":true}
 - "Sent from another device" → {"is_noise":true}
 - "https://chat.whatsapp.com/J1Z6zDuAWwpIcxCvyrEcTy" → {"is_noise":true}
-- "Tô com uma Falcon pra vender, vocês interessa?" → {"is_external_offer":true}
+- "Tô com uma Falcon pra vender, vocês interessa?" → {"is_external_offer":true,"is_moto":true}
+- "Quero vender meu Gol 2012, vocês compram?" → {"is_external_offer":true,"is_moto":false}
 - "Tenho crédito aprovado no Mercado Pago pra financiar" → {"is_mp_credit":true}
 """
 
@@ -122,7 +128,7 @@ async def extract_intent(turno: str) -> TurnIntent:
     try:
         _t0 = time.perf_counter()
         resp = await client.chat.completions.create(
-            model=s.OPENAI_MODEL,
+            model=s.EXTRACTOR_MODEL,
             response_format={"type": "json_object"},
             temperature=0.0,
             messages=[
@@ -133,7 +139,7 @@ async def extract_intent(turno: str) -> TurnIntent:
         _latency_ms = int((time.perf_counter() - _t0) * 1000)
         _usage = getattr(resp, "usage", None)
         await record_llm_usage(
-            model=s.OPENAI_MODEL,
+            model=s.EXTRACTOR_MODEL,
             call_type="intent",
             input_tokens=getattr(_usage, "prompt_tokens", 0) or 0,
             output_tokens=getattr(_usage, "completion_tokens", 0) or 0,
@@ -151,6 +157,7 @@ async def extract_intent(turno: str) -> TurnIntent:
             f"veiculo={intent.is_asking_for_vehicle} "
             f"humano={intent.wants_human} visita={intent.visit_intent} "
             f"noise={intent.is_noise} ext_offer={intent.is_external_offer} "
+            f"moto={intent.is_moto} "
             f"mp_credit={intent.is_mp_credit} query={intent.vehicle_query!r}"
         )
         return intent
