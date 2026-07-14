@@ -28,6 +28,13 @@ _NOISE_PATTERNS = [
     re.compile(r"name\s+file:\s*undefined", re.I),
     re.compile(r"https?://chat\.whatsapp\.com/\S+", re.I),
 ]
+_HUMAN_REQUEST_RE = re.compile(
+    r"\b(quer[oia]?\s+(?:falar|conversar)\s+com\s+(?:um\s+)?(?:humano|pessoa|vendedor|consultor|atendente)|"
+    r"(?:passa|pode\s+passar)\s+para\s+(?:(?:um|o)\s+)?(?:humano|vendedor|consultor|atendente)|"
+    r"me\s+liga|podem\s+me\s+ligar|quero\s+uma\s+liga[cç][aã]o|"
+    r"chama\s+(?:o\s+)?(?:vendedor|consultor|gerente))\b",
+    re.I,
+)
 
 
 def _is_system_noise(turno: str) -> bool:
@@ -38,6 +45,10 @@ def _is_system_noise(turno: str) -> bool:
     if re.fullmatch(r"https?://\S+", t):
         return True
     return any(p.search(t) for p in _NOISE_PATTERNS)
+
+
+def _is_human_request(turno: str) -> bool:
+    return bool(_HUMAN_REQUEST_RE.search(turno or ""))
 
 
 class TurnIntent(BaseModel):
@@ -51,6 +62,7 @@ class TurnIntent(BaseModel):
     is_noise: bool = Field(default=False)
     is_external_offer: bool = Field(default=False)
     is_mp_credit: bool = Field(default=False)
+    is_operational_question: bool = Field(default=False)
     # TRUE se o veículo ofertado/mencionado é MOTO (loja só trabalha carro).
     is_moto: bool = Field(default=False)
 
@@ -94,6 +106,12 @@ Retorne JSON estrito com os campos:
   do Mercado Pago ou Mercado Livre. Sinais: "crédito aprovado no Mercado Pago",
   "tenho aprovação do MP", "financiar pelo Mercado Pago".
 
+- is_operational_question (bool): TRUE quando o lead faz uma pergunta sobre
+  política/processo da loja que precisa de fonte oficial (ex.: garantia,
+  documentação, formas de pagamento, financiamento, entrega, endereço,
+  horários, test drive). FALSE para pedido de veículo, resposta de funil,
+  simulação explícita de financiamento ou pergunta de preço/estoque.
+
 Exemplos:
 - "tem fotos?" → {"is_asking_for_photos":true}
 - "manda fotos do Renegade" → {"is_asking_for_photos":true,"vehicle_query":"Renegade"}
@@ -106,6 +124,8 @@ Exemplos:
 - "Tô com uma Falcon pra vender, vocês interessa?" → {"is_external_offer":true,"is_moto":true}
 - "Quero vender meu Gol 2012, vocês compram?" → {"is_external_offer":true,"is_moto":false}
 - "Tenho crédito aprovado no Mercado Pago pra financiar" → {"is_mp_credit":true}
+- "Vocês financiam esse veículo?" → {"is_operational_question":true}
+- "Quero fazer uma simulação" → {"is_operational_question":false}
 """
 
 
@@ -122,6 +142,8 @@ def _get_client() -> AsyncOpenAI:
 async def extract_intent(turno: str) -> TurnIntent:
     if not turno.strip():
         return TurnIntent()
+
+    deterministic_human = _is_human_request(turno)
 
     s = get_settings()
     client = _get_client()
@@ -148,6 +170,9 @@ async def extract_intent(turno: str) -> TurnIntent:
         )
         data = json.loads(resp.choices[0].message.content or "{}")
         intent = TurnIntent.model_validate(data)
+        # Pedido de humano é uma regra de segurança: o regex cobre variações
+        # óbvias mesmo quando o classificador LLM estiver conservador.
+        intent.wants_human = intent.wants_human or deterministic_human
         # Gate determinístico: descarta is_noise falso-positivo em resposta real curta.
         if intent.is_noise and not _is_system_noise(turno):
             logger.info(f"[intent] is_noise descartado (resposta real) turno={turno[:40]!r}")
@@ -159,8 +184,9 @@ async def extract_intent(turno: str) -> TurnIntent:
             f"noise={intent.is_noise} ext_offer={intent.is_external_offer} "
             f"moto={intent.is_moto} "
             f"mp_credit={intent.is_mp_credit} query={intent.vehicle_query!r}"
+            f" faq_question={intent.is_operational_question}"
         )
         return intent
     except Exception as e:
         logger.error(f"[intent] falhou: {e}")
-        return TurnIntent()
+        return TurnIntent(wants_human=deterministic_human)

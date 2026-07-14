@@ -34,6 +34,7 @@ class HandoffResult(BaseModel):
     opportunity_id: str | None = None
     opportunity_stage: str | None = None
     seller_user_id: str | None = None
+    tag_removed: bool = False
 
 
 async def ensure_required_tags() -> dict[str, str]:
@@ -85,10 +86,15 @@ async def escalar_para_vendedor(
     nota_resumo: str,
     prioridade_alta: bool = False,
 ) -> HandoffResult:
-    """Aplica tags + cria nota + cria/atualiza opportunity no stage 'Em negociação'."""
+    """Cria nota, oportunidade e remove a tag que ativa o agente.
+
+    A remoção da tag é deliberadamente o último passo: enquanto a nota ou a
+    oportunidade não forem registradas, o agente continua habilitado e o
+    contexto não fica sem responsável.
+    """
     s = get_settings()
 
-    tags = [TAG_AGENTE_IA, TAG_LEAD_QUALIFICADO, TAG_AGUARDANDO_VENDEDOR]
+    tags = [TAG_LEAD_QUALIFICADO, TAG_AGUARDANDO_VENDEDOR]
     if intencao == "troca":
         tags.append(TAG_INTERESSE_TROCA)
     elif intencao == "financiamento":
@@ -100,8 +106,9 @@ async def escalar_para_vendedor(
 
     tags = list(dict.fromkeys(tags))  # dedup mantendo ordem
 
-    await aplicar_tags(contact_id, tags)
     note_id = await registrar_nota(contact_id, nota_resumo)
+
+    await aplicar_tags(contact_id, tags)
 
     opp_id: str | None = None
     async with GHLClient() as ghl:
@@ -122,6 +129,15 @@ async def escalar_para_vendedor(
         except Exception as e:
             logger.error(f"[handoff] upsert_opportunity falhou contact={contact_id}: {e}")
 
+    tag_removed = False
+    try:
+        async with GHLClient() as ghl:
+            await ghl.remove_tags(contact_id, [TAG_AGENTE_IA])
+        tag_removed = True
+        logger.info(f"[handoff] tag {TAG_AGENTE_IA} removida contact={contact_id}")
+    except Exception as e:
+        logger.error(f"[handoff] remoção da tag {TAG_AGENTE_IA} falhou contact={contact_id}: {e}")
+
     return HandoffResult(
         contact_id=contact_id,
         tags_applied=tags,
@@ -129,6 +145,7 @@ async def escalar_para_vendedor(
         opportunity_id=opp_id,
         opportunity_stage=s.STAGE_EM_NEGOCIACAO,
         seller_user_id=s.DEFAULT_SELLER_USER_ID,
+        tag_removed=tag_removed,
     )
 
 

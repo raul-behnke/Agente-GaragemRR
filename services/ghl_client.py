@@ -189,6 +189,14 @@ class GHLClient:
             "POST", f"/contacts/{contact_id}/tags", json={"tags": tags}
         )
 
+    async def remove_tags(self, contact_id: str, tags: list[str]) -> dict:
+        """Remove tags do contato via DELETE /contacts/{id}/tags."""
+        if not tags:
+            return {}
+        return await self._request(
+            "DELETE", f"/contacts/{contact_id}/tags", json={"tags": tags}
+        )
+
     async def create_note(self, contact_id: str, body: str) -> dict:
         return await self._request(
             "POST", f"/contacts/{contact_id}/notes", json={"body": body}

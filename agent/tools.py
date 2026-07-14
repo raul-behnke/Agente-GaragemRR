@@ -18,6 +18,9 @@ from services.inventory_service import get_inventory
 last_appointment_result: ContextVar[dict | None] = ContextVar(
     "last_appointment_result", default=None
 )
+last_faq_result: ContextVar[dict | None] = ContextVar(
+    "last_faq_result", default=None
+)
 
 
 async def puxar_ficha_veiculo(external_id: str) -> str:
@@ -119,4 +122,5 @@ async def consultar_faq(pergunta: str) -> str:
     """
     logger.info(f"[tool consultar_faq] pergunta={pergunta!r}")
     result = await get_faq().search(pergunta)
+    last_faq_result.set(result.model_dump())
     return result.model_dump_json()

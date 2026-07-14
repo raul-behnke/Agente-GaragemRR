@@ -38,6 +38,7 @@ from app.config import get_settings
 from services.ghl_client import GHLClient
 
 CACHE_TTL_SECONDS = 300  # 5min
+ACTIVE_STATUSES = {"active", "available", "publicado", "ativo"}
 
 
 class Vehicle(BaseModel):
@@ -147,7 +148,7 @@ class InventoryService:
         await self._ensure_fresh()
         if incluir_inativos:
             return list(self._vehicles)
-        return [v for v in self._vehicles if v.status == "active"]
+        return [v for v in self._vehicles if _norm(v.status) in ACTIVE_STATUSES]
 
     async def get_by_external_id(self, external_id: str) -> Vehicle | None:
         await self._ensure_fresh()
@@ -162,9 +163,11 @@ class InventoryService:
         await self._ensure_fresh()
 
         pool = self._vehicles if filters.incluir_inativos else [
-            v for v in self._vehicles if v.status == "active"
+            v for v in self._vehicles if _norm(v.status) in ACTIVE_STATUSES
         ]
-        total_ativo = len([v for v in self._vehicles if v.status == "active"])
+        total_ativo = len([
+            v for v in self._vehicles if _norm(v.status) in ACTIVE_STATUSES
+        ])
 
         matches = list(_apply_filters(pool, filters))
         alternativas: list[Vehicle] = []
@@ -277,35 +280,16 @@ def _apply_filters(vehicles: Iterable[Vehicle], f: VehicleFilters) -> Iterable[V
 
 
 def _relax_filters(f: VehicleFilters) -> Iterable[VehicleFilters]:
-    """Variações com filtros relaxados, em ordem de prioridade."""
-    if f.cor:
-        yield f.model_copy(update={"cor": None})
-    if f.opcional:
-        yield f.model_copy(update={"opcional": None})
-    if f.portas_minimas:
-        yield f.model_copy(update={"portas_minimas": None})
-    if f.preco_maximo:
-        yield f.model_copy(update={"preco_maximo": f.preco_maximo * 1.20})
-    if f.km_maximo:
-        yield f.model_copy(update={"km_maximo": None})
-    if f.cambio:
-        yield f.model_copy(update={"cambio": None})
-    if f.combustivel:
-        yield f.model_copy(update={"combustivel": None})
-    if f.ano_minimo:
-        yield f.model_copy(update={"ano_minimo": max(2000, f.ano_minimo - 3)})
-    # Carroceria relaxa ANTES de modelo: lead que nomeou um modelo específico
-    # (ex.: "Etios sedan") se importa mais com o modelo do que com a carroceria.
-    # carroceria_fonte costuma ser "dicionario" (baixa confiança) — manter o
-    # modelo e devolver o carro real (ainda que outra carroceria) é melhor do
-    # que descartar o modelo e oferecer um veículo aleatório de mesma carroceria.
-    if f.carroceria:
-        yield f.model_copy(update={"carroceria": None})
-    if f.modelo:
-        yield f.model_copy(update={"modelo": None})
-    if f.marca:
-        # mantém só marca + tipo_veiculo se houver
-        yield VehicleFilters(marca=f.marca, tipo_veiculo=f.tipo_veiculo)
+    """Não relaxa filtros explícitos automaticamente.
+
+    A resposta da AMC que reaproveitamos aqui é uma regra de confiança: marca,
+    modelo, categoria, câmbio, combustível, faixa de preço, ano e km são
+    restrições do lead, não sugestões. Alternativas só devem ser buscadas após
+    o agente explicar a ausência e obter autorização em uma nova mensagem.
+    """
+    # Mantém a função como iterável compatível com o chamador existente.
+    if False:
+        yield f
 
 
 def _summarize(f: VehicleFilters, n_exato: int, n_alt: int) -> str:

@@ -8,8 +8,8 @@ import time
 
 from loguru import logger
 
-from agent.breno_agent import run_agent
-from agent.tools import last_appointment_result
+from agent.breno_agent import AgentRun, run_agent
+from agent.tools import last_appointment_result, last_faq_result
 from app.config import get_settings
 from qualification.intent_extractor import extract_intent
 from qualification.pre_response_analysis import analyze
@@ -23,6 +23,7 @@ from services.events import (
     now_iso,
 )
 from services.handoff_service import escalar_para_vendedor, montar_nota_resumo
+from services.faq_service import get_faq
 from services.usage_tracker import set_turn_context
 from storage.repositories.opportunity import upsert_opportunity as upsert_opp_tracking
 from services.inventory_service import (
@@ -51,6 +52,36 @@ _PRICE_Q_RE = re.compile(
     r"quanto\s+(sai|fica|tá|ta))\b",
     re.IGNORECASE,
 )
+_RENTAL_RE = re.compile(r"\b(alug(?:uel|ar)|loca(?:ção|cao|r)|di[aá]ria|rent[- ]a[- ]car)\b", re.I)
+_TEST_DRIVE_RE = re.compile(r"\b(test[- ]?drive|teste[- ]?drive|testar\s+(?:o\s+)?carro|dirigir\s+(?:o\s+)?carro)\b", re.I)
+
+
+async def _faq_has_answer(query: str) -> bool:
+    """Retorna True somente quando o FAQ consegue responder oficialmente."""
+    try:
+        result = await get_faq().search(query)
+        return bool(result.encontrou and result.resposta_bruta)
+    except Exception as exc:
+        logger.warning(f"[orchestrator] FAQ indisponível no preflight: {exc}")
+        return False
+
+
+async def _preflight_handoff_reason(turno: str, intent) -> str | None:
+    """Decide handoffs que não devem passar pelo LLM conversacional."""
+    text = (turno or "").strip()
+    if intent.wants_human:
+        return "Lead solicitou atendimento humano."
+
+    if _RENTAL_RE.search(text) and not await _faq_has_answer(text):
+        return "Lead solicitou aluguel de veículo. Assunto fora do FAQ/escopo do agente. Atendimento humano necessário."
+
+    if _TEST_DRIVE_RE.search(text) and not await _faq_has_answer("test drive"):
+        return "Lead solicitou test drive, mas o assunto não está explicitamente disponível no FAQ. Atendimento humano necessário."
+
+    if intent.is_operational_question and not await _faq_has_answer(text):
+        return "Lead solicitou uma informação que não está disponível no FAQ. Atendimento humano necessário."
+
+    return None
 
 active_tasks: dict[str, asyncio.Task] = {}
 first_seen: dict[str, float] = {}
@@ -233,6 +264,16 @@ async def _process_contact(
 
                 # Pre-response analysis
                 analysis = await analyze(turno, state)
+                immediate_handoff_reason = await _preflight_handoff_reason(
+                    turno, early_intent
+                )
+                if immediate_handoff_reason:
+                    analysis.deve_escalar = True
+                    analysis.motivo_escalar = immediate_handoff_reason
+                    logger.info(
+                        f"[orchestrator] handoff imediato contact={contact_id} "
+                        f"motivo={immediate_handoff_reason!r}"
+                    )
 
                 # Oferta externa — MOTO está fora de escopo (loja só carro):
                 # recusa cordial + encerra.
@@ -379,14 +420,42 @@ async def _process_contact(
                         "mensagem de transferência pro consultor."
                     )
 
-                # Agente
+                # Agente. Handoffs fora do FAQ não passam pelo LLM: não devem
+                # gerar perguntas adicionais nem respostas inventadas.
                 last_appointment_result.set(None)
-                run = await run_agent(
-                    analysis=analysis,
-                    turno=turno,
-                    historico=historico,
-                    system_injections=system_injections,
-                )
+                last_faq_result.set(None)
+                if immediate_handoff_reason:
+                    run = AgentRun(
+                        response_text=(
+                            "Vou encaminhar sua solicitação para um consultor "
+                            "da Rafael Veículos, que dará continuidade ao atendimento."
+                        ),
+                        tool_calls=[],
+                    )
+                else:
+                    run = await run_agent(
+                        analysis=analysis,
+                        turno=turno,
+                        historico=historico,
+                        system_injections=system_injections,
+                    )
+                faq_result = last_faq_result.get()
+                if faq_result and faq_result.get("precisa_humano"):
+                    analysis.deve_escalar = True
+                    analysis.motivo_escalar = (
+                        "Lead solicitou uma informação que não está disponível no FAQ. "
+                        "Atendimento humano necessário."
+                    )
+                    run = AgentRun(
+                        response_text=(
+                            "Vou encaminhar sua solicitação para um consultor "
+                            "da Rafael Veículos, que dará continuidade ao atendimento."
+                        ),
+                        tool_calls=[],
+                    )
+                    logger.info(
+                        f"[orchestrator] FAQ sem resposta após tool — handoff contact={contact_id}"
+                    )
                 tool_names = [tc["name"] for tc in run.tool_calls]
 
                 # Sincroniza appointment_id se agendar_visita foi chamado com sucesso
